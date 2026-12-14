@@ -292,6 +292,7 @@ fn normalize_prompts(input: &str) -> Option<&'static str> {
         "keys" | "keycaps" | "keyboard" | "kb" => Some("keys"),
         "xbox" => Some("xbox"),
         "playstation" | "ps" | "dualsense" => Some("playstation"),
+        "steam" | "steamcontroller" | "sc" => Some("steam"),
         _ => None,
     }
 }

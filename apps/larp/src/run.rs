@@ -165,9 +165,11 @@ pub fn run(
         }
         SleepInhibitGuard
     };
-    // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
+    // On-screen button prompts (PC keyboard key caps, PlayStation, Steam
+    // Controller (2026) names L1 / R1 / L2 / R2 / L3 / R3, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
     //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    //   LARP_PROMPTS=steam|steamcontroller|sc: force the Steam Controller's names.
     {
         use larp_game::prompts::Style;
         use larp_hle::modules::gameinput::mnk::{self, PromptMode};
@@ -182,12 +184,14 @@ pub fn run(
         let selected = match env_style.as_deref() {
             Some("0" | "off" | "xbox" | "none") => SelectedPrompts::Off,
             Some("playstation" | "ps" | "dualsense") => SelectedPrompts::Fixed(Style::PlayStation),
+            Some("steam" | "steamcontroller" | "sc") => SelectedPrompts::Fixed(Style::SteamController),
             Some("keys" | "keycaps" | "keyboard" | "kb") => SelectedPrompts::Fixed(Style::KeyCaps),
             Some("auto") => SelectedPrompts::Auto,
             _ => match mnk::prompt_mode() {
                 PromptMode::Auto => SelectedPrompts::Auto,
                 PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
                 PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
+                PromptMode::SteamController => SelectedPrompts::Fixed(Style::SteamController),
                 PromptMode::Xbox => SelectedPrompts::Off,
             },
         };
@@ -199,6 +203,9 @@ pub fn run(
                 SelectedPrompts::Auto => {
                     let at_start = if larp_hle::modules::gameinput::playstation::connected() {
                         Some(Style::PlayStation)
+                    } else if larp_hle::modules::gameinput::steam_controller_present() {
+                        // Through Steam Input it is an XInput pad too.
+                        Some(Style::SteamController)
                     } else if larp_hle::modules::gameinput::xinput_connected() {
                         None
                     } else if mnk::enabled() {
@@ -212,6 +219,7 @@ pub fn run(
                             None => at_start,
                             Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
                             Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+                            Some(LastInput::SteamPad) => Some(Style::SteamController),
                             Some(LastInput::Pad) => None,
                         }
                     });
@@ -220,17 +228,20 @@ pub fn run(
                         larp_game::prompts::hook::install(
                             &image,
                             b.key_prompts,
-                            vec![Style::KeyCaps, Style::PlayStation],
+                            vec![Style::KeyCaps, Style::PlayStation, Style::SteamController],
                             pick,
                         )
                     } {
-                        Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
+                        Ok(()) => println!(
+                            "prompts        live auto (KBM / PlayStation / Steam Controller / Xbox): hook placed"
+                        ),
                         Err(refused) => println!("prompts        live auto: {refused}"),
                     }
                 }
                 SelectedPrompts::Fixed(style) => {
                     let label = match style {
                         Style::PlayStation => "PlayStation symbols",
+                        Style::SteamController => "Steam Controller names",
                         Style::KeyCaps => "Keyboard key caps",
                     };
                     let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));

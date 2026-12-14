@@ -21,6 +21,12 @@
 //! menu item under it is selected, and the map's cursor follows it, a drag
 //! pans the map and the wheel zooms about it. Not ported: the vehicle
 //! camera's auto-centre.
+//!
+//! The same hook turns the camera for the Steam Controller (2026)'s gyro and
+//! right trackpad read through SDL3 (`gameinput::steamcontroller`, radians
+//! given to [`add_turn`]), whether or not the mouse is captured, and is
+//! placed for them too when mouse aiming is off ([`turns`]); [`installed`]
+//! still says only whether the mouse aims through it.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -142,7 +148,32 @@ impl LookMotion {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The title's image while the look hook is in, for the mouse ([`BASE`] too)
+/// or for the Steam Controller (2026)'s turns alone.
+static HOOK_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
+/// The Steam Controller's camera turn not yet given (radians: heading, pitch).
+static TURN: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
+/// `(block, when, engine ms, heading, pitch)` of the last turn handed out,
+/// for a second camera in the same tick, as [`LATCH`] for the mouse.
+static TURN_LATCH: std::sync::Mutex<(usize, u64, u32, f32, f32)> =
+    std::sync::Mutex::new((0, 0, 0, 0.0, 0.0));
+/// When a camera last took the look (µs since start; 0: never), whatever
+/// drives it: a turn comes only while the title asks for the camera.
+static TURN_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// The F10 menu or the pipeline warm-up holds the input back now.
+static INPUT_HELD: AtomicBool = AtomicBool::new(false);
+/// The mouse's motion (|x| + |y|, in its counts) since the start of its
+/// window, and when that began (µs on [`now_us`]'s clock).
+static MOTION_SUM: AtomicU32 = AtomicU32::new(0);
+static MOTION_FROM_US: AtomicU64 = AtomicU64::new(0);
+/// Motion this far within [`MOTION_WINDOW_US`] is the player using the
+/// mouse, for the prompts (`gameinput::last_input`): a mouse knocked on the
+/// desk, or a sensor that wanders, moves a few counts (the owner, test D30:
+/// "rare" times the prompts said "F" instead of Y while the controller was
+/// played); a hand moving it hundreds.
+const MOUSE_USED_COUNTS: u32 = 100;
+const MOTION_WINDOW_US: u64 = 250_000;
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
@@ -189,21 +220,141 @@ pub fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
+/// The look hook is in for the Steam Controller (2026)'s gyro and trackpad
+/// turns (with the mouse's or without).
+pub fn turns() -> bool {
+    HOOK_BASE.load(Ordering::Acquire) != 0
+}
+
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
-/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
-/// before the title runs.
+/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]; or, for
+/// the Steam Controller (2026)'s gyro and trackpad turns alone, when they
+/// are wanted (`gameinput::steam_controller_turns_wanted`). Call before
+/// the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+    let pad = crate::modules::gameinput::steam_controller_turns_wanted();
+    let aim = match crate::modules::gameinput::aim_settings() {
+        Some(aim) if !aim.native => {
+            tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+            None
+        }
+        aim => aim,
+    };
+    if aim.is_none() && !pad {
         return;
     }
     if blake3_hex != BUILD {
-        tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        if aim.is_some() {
+            tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        }
+        if pad {
+            tracing::warn!("Steam Controller camera: no look hook for this build; the gyro and trackpad do not turn it");
+        }
         return;
     }
-    // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    match aim {
+        // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+        Some(aim) => unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) },
+        // SAFETY: as above.
+        None => unsafe { install_turns(base) },
+    }
+}
+
+/// Installs the look hook for the Steam Controller (2026)'s turns alone:
+/// the mouse is not captured, and [`installed`] stays false.
+///
+/// # Safety
+/// `base` is the mapped title image of [`BUILD`], and no title thread runs.
+unsafe fn install_turns(base: usize) {
+    let stub = match callhook::after_stub(look_returned) {
+        Ok(stub) => stub,
+        Err(e) => {
+            tracing::warn!("Steam Controller camera: not in, its return stub was not made: {e}");
+            return;
+        }
+    };
+    AFTER.store(stub, Ordering::Relaxed);
+    HOOK_BASE.store(base, Ordering::Release);
+    // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
+    match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+        Ok(()) => tracing::info!(
+            at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+            mouse = false,
+            steam_controller = true,
+            "Steam Controller camera: the gyro and right trackpad turn the camera through the title's look"
+        ),
+        Err(e) => {
+            HOOK_BASE.store(0, Ordering::Release);
+            tracing::warn!("Steam Controller camera: not in, the look's entry is not the code expected: {e}");
+        }
+    }
+}
+
+/// A camera turn in radians (heading left positive, pitch up positive), from
+/// the Steam Controller's gyro or right trackpad. Dropped while the title has
+/// not asked for the camera lately (menus, the map), so the view does not
+/// jump afterwards.
+pub fn add_turn(heading: f32, pitch: f32) {
+    if HOOK_BASE.load(Ordering::Relaxed) == 0 || !(heading.is_finite() && pitch.is_finite()) {
+        return;
+    }
+    let last = TURN_LOOK_US.load(Ordering::Relaxed);
+    if last == 0 || now_us().saturating_sub(last) >= STALE_US {
+        return;
+    }
+    let mut turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    turn.0 += heading;
+    turn.1 += pitch;
+}
+
+/// Whether the F10 menu or the pipeline warm-up holds the input back, from
+/// the input poll: no gyro or trackpad turn then.
+pub(crate) fn set_input_held(held: bool) {
+    INPUT_HELD.store(held, Ordering::Relaxed);
+}
+
+/// The Steam Controller's turn since the last hand-out, repeated for a
+/// second camera in the same tick; nothing while a wheel is open (`wheel`,
+/// asked only when there is a turn) or the input is held back.
+fn take_turn(block: usize, engine_ms: u32, wheel: &dyn Fn() -> bool) -> (f32, f32) {
+    let now = now_us();
+    TURN_LOOK_US.store(now, Ordering::Relaxed);
+    let mut latch = TURN_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, last_ms, last_h, last_p) = *latch;
+    if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
+        return (last_h, last_p);
+    }
+    let turn = std::mem::take(&mut *TURN.lock().unwrap_or_else(|e| e.into_inner()));
+    let turn = if turn == (0.0, 0.0) || INPUT_HELD.load(Ordering::Relaxed) || wheel() {
+        (0.0, 0.0)
+    } else {
+        turn
+    };
+    *latch = (block, now, engine_ms, turn.0, turn.1);
+    turn
+}
+
+/// Adds the mouse's motion `dx`, `dy` to its window; whether it has now gone
+/// far enough to be the player using the mouse ([`MOUSE_USED_COUNTS`]).
+fn note_motion(dx: i32, dy: i32) -> bool {
+    let add = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+    let from = MOTION_FROM_US.load(Ordering::Relaxed);
+    let (from, sum, used) = motion_sum(from, MOTION_SUM.load(Ordering::Relaxed), now_us(), add);
+    MOTION_FROM_US.store(from, Ordering::Relaxed);
+    MOTION_SUM.store(sum, Ordering::Relaxed);
+    used
+}
+
+/// The mouse's motion window (its start `from_us` and its `sum`) with `add`
+/// more at `now_us` (past [`MOTION_WINDOW_US`] a new window begins), and
+/// whether it has gone far enough to be the player using it.
+fn motion_sum(from_us: u64, sum: u32, now_us: u64, add: u32) -> (u64, u32, bool) {
+    let (from, sum) = if now_us.saturating_sub(from_us) > MOTION_WINDOW_US {
+        (now_us, add)
+    } else {
+        (from_us, sum.saturating_add(add))
+    };
+    (from, sum, sum >= MOUSE_USED_COUNTS)
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -225,6 +376,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    HOOK_BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
@@ -232,6 +384,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
                 invert_y,
+                steam_controller = crate::modules::gameinput::steam_controller_turns_wanted(),
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
             start_raw_input_thread();
@@ -242,6 +395,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            HOOK_BASE.store(0, Ordering::Release);
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
@@ -277,7 +431,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let s34 = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
         count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
     };
-    let base = BASE.load(Ordering::Relaxed);
+    let base = HOOK_BASE.load(Ordering::Relaxed);
+    // The mouse aims through the hook (else it is in for the Steam
+    // Controller's turns alone).
+    let mouse = BASE.load(Ordering::Relaxed) != 0;
     // SAFETY: `ENGINE_TIME_MS` lies in the mapped title image when `base != 0`.
     let now_ms = if base != 0 {
         unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
@@ -286,20 +443,28 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // A secondary camera can be idle while the live camera still needs
     // this tick's counts. Publish the same decision to routing and FrameWarp.
-    let mut tick = TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let locked = tick.record(now_us(), now_ms, block_locked);
-    let changed = LOOK_LOCKED_BY_BLOCK.swap(locked, Ordering::Relaxed) != locked;
-    if changed {
-        larp_gpu::framewarp::set_look_locked(locked);
-    }
-    drop(tick);
-    if changed {
-        tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
-    }
-    if block_locked {
-        if locked {
-            discard_raw();
+    let locked = mouse && {
+        let mut tick = TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let locked = tick.record(now_us(), now_ms, block_locked);
+        let changed = LOOK_LOCKED_BY_BLOCK.swap(locked, Ordering::Relaxed) != locked;
+        if changed {
+            larp_gpu::framewarp::set_look_locked(locked);
         }
+        drop(tick);
+        if changed {
+            tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
+        }
+        locked
+    };
+    if block_locked && locked {
+        discard_raw();
+    }
+    // The mouse never turns a camera the title locked; the Steam Controller's
+    // gyro and trackpad still do, as larp's camera hook let them (test D30:
+    // the trackpad looks around after the right pad's press, R3, switches
+    // the camera, and the title locks that camera's look block).
+    let steam_only = block_locked;
+    if steam_only && !crate::modules::gameinput::steam_controller_turns_wanted() {
         return;
     }
 
@@ -312,8 +477,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let (sx, sy) = (zoom(0x30), zoom(0x34));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
-    let (dx, dy) = take_delta(block as usize, now_ms, scale);
-    if dx == 0 && dy == 0 {
+    let (dx, dy) =
+        if mouse && !steam_only { take_delta(block as usize, now_ms, scale) } else { (0, 0) };
+    // SAFETY: `base` is the image of [`BUILD`] while the hook is in.
+    let wheel = || unsafe { radial_wheel_at(base) };
+    let (turn_h, turn_p) = take_turn(block as usize, now_ms, &wheel);
+    if dx == 0 && dy == 0 && turn_h == 0.0 && turn_p == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -321,8 +490,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         unsafe {
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -(dx as f32) * sens * sx + turn_h * sx;
+            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy + turn_p * sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -829,9 +998,10 @@ fn raw_input(lparam: isize) {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {
             crate::vehicle::note_mouse_motion();
         }
-        // Require at least 4 raw counts in a single packet so nudging the desk
-        // does not switch live prompts back to keyboard/mouse.
-        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
+        // At least 100 raw counts within 0.25 s (`note_motion`), so a nudged
+        // desk or a wandering sensor does not switch live prompts back to
+        // keyboard/mouse.
+        if note_motion(mouse.lLastX, mouse.lLastY) {
             crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {
@@ -904,11 +1074,19 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 
 /// The weapon / equipment / radio wheel shows (and no pause or shop menu).
 pub fn radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    unsafe { radial_wheel_at(BASE.load(Ordering::Acquire)) }
+}
+
+/// [`radial_wheel_active`] in the image at `base` (0: none).
+///
+/// # Safety
+/// `base` is 0 or the mapped title image of [`BUILD`].
+unsafe fn radial_wheel_at(base: usize) -> bool {
     if base == 0 || map_active() {
         return false;
     }
-    // SAFETY: `BASE` is set only for the image of [`BUILD`].
+    // SAFETY: the caller's.
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0
@@ -1814,6 +1992,68 @@ unsafe fn install_menus(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
+
+    /// The owner, test D30: "rare" times the prompts said "F" instead of Y.
+    #[test]
+    fn a_mouse_knocked_on_the_desk_is_not_the_player_using_it() {
+        use super::motion_sum;
+        assert_eq!(motion_sum(0, 0, 4_000, 30), (0, 30, false), "a knock");
+        assert_eq!(motion_sum(0, 30, 200_000, 20), (0, 50, false));
+        // A sensor wandering a count now and then never gets there.
+        let mut window = (0, 0);
+        for us in (0..60_000_000).step_by(100_000) {
+            let (from, sum, used) = motion_sum(window.0, window.1, us, 1);
+            assert!(!used, "wandering at {us} us");
+            window = (from, sum);
+        }
+        assert_eq!(motion_sum(0, 90, 300_000, 20), (300_000, 20, false), "a new window");
+        assert_eq!(motion_sum(0, 90, 240_000, 20), (0, 110, true), "a hand moving it");
+        assert_eq!(motion_sum(0, 0, 9_000_000, 150), (9_000_000, 150, true), "one quick move");
+        // One packet's worth that a nudged desk can give is not enough.
+        assert_eq!(motion_sum(0, 0, 9_000_000, 4), (9_000_000, 4, false));
+        assert_eq!(motion_sum(0, 0, 9_000_000, u32::MAX), (9_000_000, u32::MAX, true));
+    }
+
+    /// Touches the hook's turn statics: the only test that does.
+    #[test]
+    fn steam_controller_turns_reach_the_camera_once_and_never_while_held_or_in_a_wheel() {
+        use super::{HOOK_BASE, TURN, TURN_LATCH, TURN_LOOK_US, add_turn, now_us, set_input_held, take_turn};
+        use std::sync::atomic::Ordering;
+        let no_wheel = || false;
+        // No hook: a turn goes nowhere.
+        add_turn(0.5, 0.5);
+        assert_eq!(*TURN.lock().unwrap(), (0.0, 0.0));
+        HOOK_BASE.store(0x1_4000_0000, Ordering::Relaxed);
+        // The title has not asked for the camera lately (a menu): dropped.
+        TURN_LOOK_US.store(0, Ordering::Relaxed);
+        add_turn(0.5, 0.5);
+        assert_eq!(*TURN.lock().unwrap(), (0.0, 0.0));
+        // In play: turns add up and are handed out once.
+        TURN_LOOK_US.store(now_us(), Ordering::Relaxed);
+        add_turn(0.25, -0.125);
+        add_turn(0.25, -0.125);
+        add_turn(f32::NAN, 1.0);
+        assert_eq!(take_turn(1, 7, &no_wheel), (0.5, -0.25));
+        // The second camera in the same engine tick gets the same turn; the
+        // first asking again in a later tick gets none.
+        assert_eq!(take_turn(2, 7, &no_wheel), (0.5, -0.25));
+        *TURN_LATCH.lock().unwrap() = (0, 0, 0, 0.0, 0.0);
+        assert_eq!(take_turn(1, 8, &no_wheel), (0.0, 0.0));
+        // Held back (F10) or a wheel open: the turn is dropped, not kept for later.
+        *TURN_LATCH.lock().unwrap() = (0, 0, 0, 0.0, 0.0);
+        add_turn(0.5, 0.0);
+        set_input_held(true);
+        assert_eq!(take_turn(1, 9, &no_wheel), (0.0, 0.0));
+        set_input_held(false);
+        *TURN_LATCH.lock().unwrap() = (0, 0, 0, 0.0, 0.0);
+        assert_eq!(take_turn(1, 10, &no_wheel), (0.0, 0.0));
+        *TURN_LATCH.lock().unwrap() = (0, 0, 0, 0.0, 0.0);
+        add_turn(0.5, 0.0);
+        assert_eq!(take_turn(1, 11, &|| true), (0.0, 0.0));
+        *TURN_LATCH.lock().unwrap() = (0, 0, 0, 0.0, 0.0);
+        assert_eq!(take_turn(1, 12, &no_wheel), (0.0, 0.0));
+        HOOK_BASE.store(0, Ordering::Relaxed);
+    }
 
     #[test]
     fn slow_camera_ticks_still_receive_recent_motion() {

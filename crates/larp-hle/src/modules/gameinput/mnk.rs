@@ -343,10 +343,13 @@ pub enum PromptMode {
     Xbox,
     /// PlayStation DualSense / DualShock symbols.
     PlayStation,
+    /// The Steam Controller (2026)'s names: L1 / R1, L2 / R2, L3 / R3.
+    SteamController,
 }
 
 impl PromptMode {
-    pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::Keys, Self::Xbox, Self::PlayStation];
+    pub(crate) const ALL: [Self; 5] =
+        [Self::Auto, Self::Keys, Self::Xbox, Self::PlayStation, Self::SteamController];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -354,6 +357,7 @@ impl PromptMode {
             Self::Keys => "keys",
             Self::Xbox => "xbox",
             Self::PlayStation => "playstation",
+            Self::SteamController => "steam",
         }
     }
 
@@ -363,6 +367,7 @@ impl PromptMode {
             "keys" | "keycaps" | "keyboard" | "kb" => Self::Keys,
             "xbox" => Self::Xbox,
             "playstation" | "ps" | "dualsense" => Self::PlayStation,
+            "steam" | "steamcontroller" | "sc" => Self::SteamController,
             _ => return None,
         })
     }
@@ -1657,6 +1662,13 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, axis(4)),
         (C::LeftStickUp, axis(5)),
     ]
+}
+
+/// `controls.ini` beside `bindings.ini` (where [`configured_path`] puts
+/// it, whether or not mouse and keyboard is on): the Steam Controller
+/// (2026)'s `steam_*` settings (`super::steamcontroller::config`).
+pub(crate) fn controls_ini_path() -> PathBuf {
+    configured_path().0.with_file_name("controls.ini")
 }
 
 pub(crate) fn bindings_path() -> Option<PathBuf> {
@@ -4835,6 +4847,7 @@ mod tests {
         for (style, expected) in [
             ("xbox", PromptMode::Xbox),
             ("playstation", PromptMode::PlayStation),
+            ("steam", PromptMode::SteamController),
             ("auto", PromptMode::Auto),
             ("keys", PromptMode::Auto),
         ] {
