@@ -31,13 +31,20 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod devices;
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
 pub mod mnk;
+mod nearness;
+mod pcm;
 pub mod playstation;
+mod police;
 mod ps5_trigger;
+mod steamcontroller;
+mod steaminput;
 mod taps;
+mod tones;
 mod touchpad;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
@@ -144,6 +151,9 @@ pub enum LastInput {
     Pad,
     /// A DualSense / DualSense Edge / DualShock 4 read over native HID or SDL.
     PlayStationPad,
+    /// A Steam Controller (2026) or Steam Deck, read by the layer through SDL
+    /// or behind Steam Input's emulated pad.
+    SteamPad,
 }
 
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
@@ -155,6 +165,7 @@ impl LastInput {
             Self::KeyboardMouse => 1,
             Self::Pad => 2,
             Self::PlayStationPad => 3,
+            Self::SteamPad => 5,
         }
     }
 
@@ -163,6 +174,7 @@ impl LastInput {
             1 => Some(Self::KeyboardMouse),
             2 => Some(Self::Pad),
             3 => Some(Self::PlayStationPad),
+            5 => Some(Self::SteamPad),
             _ => None,
         }
     }
@@ -190,13 +202,37 @@ pub fn xinput_connected() -> bool {
     }
 }
 
+/// Whether a Steam Controller (2026) is there for a pad source to read,
+/// asked once at start for the prompt style: behind Steam Input's virtual
+/// pad in an XInput slot (a game Steam started), or attached (its USB ids,
+/// the Steam Controller Puck's included) with `SDL3.dll` there to read it.
+pub fn steam_controller_present() -> bool {
+    use larp_core::steampad::Family;
+    let found = steaminput::hid_devices();
+    let behind_steam_input = steaminput::virtual_families(&found, &steaminput::virtual_gamepad_info())
+        .contains(&Some(Family::SteamController2026));
+    let attached = steaminput::steam_controller_attached(&found);
+    let sdl = sdl::dll_present();
+    tracing::info!(behind_steam_input, attached, sdl, "input: Steam Controller (2026) at start");
+    behind_steam_input || (attached && sdl)
+}
+
+/// Whether the camera hook should be placed for the Steam Controller
+/// (2026)'s gyro and right trackpad (`crate::mouselook`): `SDL3.dll` is
+/// there to read the controller and `controls.ini` has either turn the camera.
+pub fn steam_controller_turns_wanted() -> bool {
+    sdl::dll_present() && steamcontroller::config().turns_camera()
+}
+
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
-/// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
-/// #1525/#1380/#1672). Call once the title is mapped, before it runs.
+/// dynamic light bar, police light bar flasher and USB PadHaptics hooks
+/// (ported from larpcity/larp #1525/#1380/#1672). Call once the title is
+/// mapped, before it runs.
 pub fn install_dualsense_triggers() {
     #[cfg(windows)]
     {
         playstation::install_hook();
+        police::install();
         haptics::install();
     }
 }
@@ -214,13 +250,15 @@ pub fn stop_playstation_rumble() -> bool {
     }
 }
 
-/// Releases DualSense adaptive triggers, stops rumble on PlayStation pads and
-/// stops USB PadHaptics. Safe from any exit path, more than once.
+/// Releases DualSense adaptive triggers, stops rumble on PlayStation pads,
+/// stops USB PadHaptics and gives a Steam Controller (2026) its own light
+/// back. Safe from any exit path, more than once.
 pub fn shutdown() {
     #[cfg(windows)]
     {
         haptics::stop();
         playstation::stop_rumble();
+        sdl::lights_back();
     }
 }
 
@@ -231,6 +269,15 @@ pub(crate) fn note_input(input: LastInput) {
 /// The kind of device the player used last; `None` until any input is seen.
 pub fn last_input() -> Option<LastInput> {
     LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad, LastInput::SteamPad] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
 }
 
 /// A pad of the host's (not the script, not the keyboard) has pressed
@@ -852,16 +899,40 @@ fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: O
 }
 
 fn host_activity(pads: &[Option<PadState>; PADS], ps_slots: &[bool; PADS]) -> Option<LastInput> {
+    host_activity_of(pads, ps_slots, devices::slot_input)
+}
+
+/// [`host_activity`] with `kind` naming what each non-PlayStation slot's
+/// presses count as (a Steam Controller (2026) or Steam Deck: its own).
+fn host_activity_of(
+    pads: &[Option<PadState>; PADS],
+    ps_slots: &[bool; PADS],
+    kind: impl Fn(usize) -> LastInput,
+) -> Option<LastInput> {
     let mut activity = None;
-    for (pad, &is_ps) in pads.iter().zip(ps_slots) {
+    for (slot, (pad, &is_ps)) in pads.iter().zip(ps_slots).enumerate() {
         if pad.is_some_and(|p| p.pressed()) {
             if is_ps {
                 return Some(LastInput::PlayStationPad);
             }
-            activity = Some(LastInput::Pad);
+            activity = Some(kind(slot));
         }
     }
     activity
+}
+
+#[cfg(test)]
+#[test]
+fn a_steam_pads_presses_count_as_its_own_and_a_playstation_pad_still_wins() {
+    let pressed = Some(PadState { buttons: A, ..PadState::default() });
+    let steam_in_1 = |slot: usize| if slot == 1 { LastInput::SteamPad } else { LastInput::Pad };
+    let pads = [None, pressed, None, None];
+    assert_eq!(host_activity_of(&pads, &[false; PADS], steam_in_1), Some(LastInput::SteamPad));
+    let pads = [pressed, None, None, None];
+    assert_eq!(host_activity_of(&pads, &[false; PADS], steam_in_1), Some(LastInput::Pad));
+    let pads = [None, pressed, pressed, None];
+    let ps = [false, false, true, false];
+    assert_eq!(host_activity_of(&pads, &ps, steam_in_1), Some(LastInput::PlayStationPad));
 }
 
 // Select both state and activity. An idle HID pad still owns input in
@@ -1787,6 +1858,9 @@ impl Hub {
         };
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
         let (pad, keys) = menu_input(host_pad, perf_key(keys), back, chord);
+        // No Steam Controller (2026) gyro or trackpad turn while F10 or the
+        // pipeline warm-up holds the input (`crate::mouselook::add_turn`).
+        crate::mouselook::set_input_held(f10_open() || larp_gpu::pipeline::holding_input());
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -2369,6 +2443,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     }
     let feedback = Feedback::current();
     if !feedback.enabled() {
+        TRIGGER_LEVELS.store(0, Ordering::Relaxed);
         return;
     }
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
@@ -2381,6 +2456,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         playstation::set_levels(feedback, left_trigger, right_trigger);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    TRIGGER_LEVELS.store(
+        u32::from(speed(left_trigger)) << 16 | u32::from(speed(right_trigger)),
+        Ordering::Relaxed,
+    );
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
@@ -2389,6 +2468,19 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let wanted = feedback.motors(speed(low), speed(high));
     device.hub().rumble.store(wanted.0, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
+}
+
+/// The title's trigger motor levels (`SetRumble`'s third and fourth), left
+/// in the high half: XInput has no trigger motors, so they go nowhere else;
+/// a Steam Controller (2026) feels them in its grips. The title has one pad,
+/// which every host pad stands for.
+static TRIGGER_LEVELS: AtomicU32 = AtomicU32::new(0);
+
+/// The title's trigger motor levels for host slot `_slot` (left, right; 0 to 1).
+pub(super) fn trigger_levels(_slot: usize) -> [f32; 2] {
+    let levels = TRIGGER_LEVELS.load(Ordering::Relaxed);
+    let level = |speed: u32| (speed & 0xffff) as f32 / f32::from(u16::MAX);
+    [level(levels >> 16), level(levels)]
 }
 
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -2562,8 +2654,11 @@ mod host {
     /// A trigger pressed past this counts as down in the edge lines.
     const TRIGGER_DOWN: u8 = 128;
 
-    /// Asks XInput about every slot that had no pad when last asked.
+    /// Asks XInput about every slot that had no pad when last asked; when a
+    /// pad came, asks Raw Input and Steam which device is behind each slot
+    /// ([`virtual_pads`]).
     fn empty_slots() {
+        let mut came = false;
         for (slot, connected) in CONNECTED.iter().enumerate() {
             if connected.load(Ordering::Relaxed) {
                 continue;
@@ -2574,7 +2669,25 @@ mod host {
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
             stats::get_state(asked.elapsed(), false);
             connected.store(found, Ordering::Relaxed);
+            came |= found;
         }
+        if came {
+            virtual_pads();
+        }
+    }
+
+    /// Per slot, the real device behind Steam Input's virtual pad there, for
+    /// the prompts (`super::devices`). Off the poll thread: the device list
+    /// is not free.
+    fn virtual_pads() {
+        let found = super::steaminput::hid_devices();
+        let families = super::steaminput::virtual_families(&found, &super::steaminput::virtual_gamepad_info());
+        for (slot, family) in families.iter().enumerate() {
+            if let Some(family) = family {
+                tracing::info!(slot, real = family.name(), "host pads: Steam Input's virtual pad");
+            }
+        }
+        super::devices::set_virtual(families);
     }
 
     const BUTTONS: [(u16, u32); 14] = [
@@ -2637,6 +2750,7 @@ mod host {
                 });
             });
             if !CONNECTED[slot].load(Ordering::Relaxed) {
+                super::devices::set_family(slot, None);
                 return None;
             }
             let mut state = XINPUT_STATE::default();
@@ -2647,8 +2761,13 @@ mod host {
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
+                super::devices::set_family(slot, None);
                 return None;
             }
+            // Steam Input's emulated pad: the real device behind it.
+            let family =
+                super::devices::virtual_family(slot).unwrap_or(larp_core::steampad::Family::Xbox);
+            super::devices::set_family(slot, Some(family));
             let down = u32::from(state.Gamepad.wButtons)
                 | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
@@ -2688,14 +2807,34 @@ mod host {
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
         let held = (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
+            .filter(|&vk| keyboard_key(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
         key_states(held)
     }
 
+    /// Whether `vk` is a keyboard's: not one of the virtual keys Windows
+    /// gives for a gamepad's presses (`VK_GAMEPAD_*`, 0xC3 to 0xDA) or for
+    /// moving about a UI (`VK_NAVIGATION_*`, 0x88 to 0x8F). Those are not
+    /// the player at the keyboard, and the prompts must not turn to key caps
+    /// for them (the owner, D30: "rare" times they said "F" instead of Y).
+    pub(super) fn keyboard_key(vk: u8) -> bool {
+        !(0x88..=0x8F).contains(&vk) && !(0xC3..=0xDA).contains(&vk)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_gamepads_virtual_keys_are_not_the_keyboards() {
+            assert!(keyboard_key(b'F') && keyboard_key(0x87) && keyboard_key(0xC1));
+            assert!(keyboard_key(0x90) && keyboard_key(0xC2) && keyboard_key(0xDB));
+            assert!(!keyboard_key(0xC3), "VK_GAMEPAD_A");
+            assert!(!keyboard_key(0xC6), "VK_GAMEPAD_Y");
+            assert!(!keyboard_key(0xDA), "VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT");
+            assert!(!keyboard_key(0x88) && !keyboard_key(0x8E), "VK_NAVIGATION_*");
+        }
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {

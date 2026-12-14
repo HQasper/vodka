@@ -307,6 +307,9 @@ fn run(job: Job) {
 
 fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) -> ApuResult {
     let mut result = before;
+    // The game-audio tap's name for this stream (`soundtap`): the connection
+    // and the stream's number.
+    let tap = (std::ptr::from_ref(shared).addr(), stream as u32);
     let mut decoder = shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
     match command {
         Command::Activate { channels } => {
@@ -324,11 +327,13 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
                 if let Some(mut d) = reused {
                     d.reset_state();
                     *decoder = Some(d);
+                    super::soundtap::started(tap.0, tap.1, channels as usize);
                     S_OK
                 } else {
                     match Decoder::new(48_000, channels as usize) {
                         Ok(d) if (1..=2).contains(&channels) => {
                             *decoder = Some(d);
+                            super::soundtap::started(tap.0, tap.1, channels as usize);
                             S_OK
                         }
                         _ => {
@@ -343,16 +348,18 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
             if let Some(d) = decoder.take() {
                 shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push(d);
             }
+            super::soundtap::ended(tap.0, tap.1);
         }
         Command::Reset => {
             if let Some(d) = decoder.as_mut() {
                 d.reset_state();
+                super::soundtap::started(tap.0, tap.1, 0);
             }
         }
         Command::Notify => {}
         Command::Process(command) => {
             PCM.with_borrow_mut(|pcm| match decoder.as_mut() {
-                Some(d) => process(d, shared.options, &command, pcm, &mut result),
+                Some(d) => process(d, shared.options, &command, pcm, &mut result, tap),
                 None => {
                     odd("Opus stream: packet for a stream not active", stream, format_args!(""));
                     result.error = INVALID_STREAM;
@@ -565,6 +572,7 @@ fn process(
     command: &Process,
     pcm: &mut Vec<f32>,
     result: &mut ApuResult,
+    tap: (usize, u32),
 ) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
@@ -595,6 +603,7 @@ fn process(
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &pcm[first * channels..(first + frames) * channels];
+    super::soundtap::decoded(tap.0, tap.1, packet, kept, channels);
     // SAFETY: `frames` is capped by the output byte length, and the guest
     // buffer can be unaligned.
     let write = |at: usize, value: f32| unsafe {

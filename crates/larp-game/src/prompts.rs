@@ -1,15 +1,17 @@
-//! Keyboard key caps or PlayStation symbols in place of the title's Xbox
-//! button pictures.
+//! Keyboard key caps, PlayStation symbols or the Steam Controller (2026)'s
+//! button names in place of the title's Xbox button pictures.
 //!
 //! The title draws a control's prompt as an icon of one UI movie, picked by
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
-//! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding; they follow a device
-//! change only from the next load of the icon movie (`hook::Pick`), and the
-//! title's animated prompts keep their own pictures.
+//! of the buttons as a PlayStation pad's symbols, and its Steam Controller
+//! style names the shoulders, triggers and stick clicks L1, R1, L2, R2, L3
+//! and R3. [`hook`] hands the redrawn movie to the title. The movie is
+//! recognised by its structure, and nothing of it is kept here. Prompts do
+//! not follow rebinding; they follow a device change only from the next load
+//! of the icon movie (`hook::Pick`), and the title's animated prompts keep
+//! their own pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -37,6 +39,10 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// The Steam Controller (2026)'s names: L1, R1, L2, R2, L3 and R3 for
+    /// the shoulders, triggers and stick clicks; the title's own A, B, X,
+    /// Y, d-pad, sticks, View and Menu, which the controller shares.
+    SteamController,
 }
 
 impl Style {
@@ -53,6 +59,17 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::SteamController => playstation::steam_controller(movie, glyph),
+        }
+    }
+
+    /// A name for the log.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::KeyCaps => "key caps",
+            Self::PlayStation => "PlayStation symbols",
+            Self::SteamController => "Steam Controller names",
         }
     }
 }
@@ -278,10 +295,13 @@ const DRIVE_SOURCES: [u8; 6] = [4, 10, 6, 9, 11, 12];
 pub const LITERAL_A_SLOT: PadControl = PadControl::Y;
 const LITERAL_A_ICON: u32 = PAD_ICONS[4];
 const A_ICON: u32 = PAD_ICONS[6];
-const FOOT_LOOK: usize = 3;
+const FOOT_LOOK: usize = LOOKS.len();
+/// A nibble's code `n` (1 to 15) selects look `n + CODE_BASE`: the first
+/// on-foot key cap look is code 1.
+const CODE_BASE: usize = FOOT_LOOK - 1;
 const DRIVE_LOOK: usize = FOOT_LOOK + FOOT_SOURCES.len() - 1;
 const LITERAL_LOOK: usize = DRIVE_LOOK + DRIVE_SOURCES.len();
-const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] && LITERAL_LOOK - 2 <= 15);
+const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] && LITERAL_LOOK - CODE_BASE <= 15);
 
 pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
     let _ = DRIVING_KEYS.set(keys);
@@ -320,19 +340,19 @@ impl KeyCapLayout {
             };
             let shift = to * 4;
             // Zero means the original label, including any ambiguous
-            // destination. Codes 1..=15 select looks 3..=17.
+            // destination. Codes 1..=15 select looks FOOT_LOOK..=LITERAL_LOOK.
             if seen & (1 << to) != 0 {
                 result &= !(15 << shift);
             } else {
                 seen |= 1 << to;
-                result |= ((first_look + i - 2) as u64) << shift;
+                result |= ((first_look + i - CODE_BASE) as u64) << shift;
             }
         }
         // An explicit action wins, even when multiple actions share a button
         // and the inverse deliberately keeps its original label.
         for &to in literal {
             if to < 16 && seen & (1 << to) == 0 {
-                result |= ((LITERAL_LOOK - 2) as u64) << (to * 4);
+                result |= ((LITERAL_LOOK - CODE_BASE) as u64) << (to * 4);
             }
         }
         Self(result)
@@ -351,14 +371,14 @@ impl KeyCapLayout {
     fn marker(self, source: u8) -> usize {
         let code = self.code(source);
         if code != 0 {
-            return code + 2;
+            return code + CODE_BASE;
         }
         // A partial layout can route X to A with no replacement for X
         // (#1147, #1171). Don't also show Space on X when that key now
         // presses A. Keep the title's button picture until a route exists.
         if self.0 != 0
             && let Some(i) = FOOT_SOURCES.iter().position(|&from| from == source)
-            && (0..16).any(|to| self.code(to) == FOOT_LOOK + i - 2)
+            && (0..16).any(|to| self.code(to) == FOOT_LOOK + i - CODE_BASE)
         {
             return 0;
         }
@@ -735,11 +755,13 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
+        Some(Style::SteamController) => b"platform_stmx",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(Style::PlayStation)];
+pub(crate) const LOOKS: [Option<Style>; 4] =
+    [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::SteamController)];
 
 /// The package prefix of the live icon classes, which show every look and
 /// keep showing the one picked now.
@@ -749,12 +771,13 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
-/// Three standard looks plus the current on-foot and driving key caps.
+/// Four standard looks ([`LOOKS`]) plus the current on-foot and driving key caps.
 pub(crate) const LOOK_MARKERS: [&[u8]; LITERAL_LOOK + 1] = [
     b"larp_look.L0", b"larp_look.L1", b"larp_look.L2", b"larp_look.L3", b"larp_look.L4",
     b"larp_look.L5", b"larp_look.L6", b"larp_look.L7", b"larp_look.L8", b"larp_look.L9",
     b"larp_look.L10", b"larp_look.L11", b"larp_look.L12", b"larp_look.L13",
     b"larp_look.L14", b"larp_look.L15", b"larp_look.L16", b"larp_look.L17",
+    b"larp_look.L18",
 ];
 
 const CAP_PROBE: &[u8] = b"larp_look.Cap";
@@ -813,9 +836,9 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
         };
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
-    // Most icons retain their original three children. Only the small
+    // Most icons hold one child per standard look ([`LOOKS`]). Only the small
     // group with alternate key caps needs the rest. No glyph work per frame.
-    for (count, base_name) in [(3, LIVE_BASE), (LOOK_MARKERS.len(), &b"larp_live.GameplayIcon"[..])] {
+    for (count, base_name) in [(LOOKS.len(), LIVE_BASE), (LOOK_MARKERS.len(), &b"larp_live.GameplayIcon"[..])] {
         if !numbers.iter().any(|(_, classes)| classes.len() == count) {
             continue;
         }
@@ -934,7 +957,7 @@ fn live_base(
             let class = abc.class_name(class)?;
             code = code.getlex(class);
         }
-        let probe = if count == 3 { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
+        let probe = if count == LOOKS.len() { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
         code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
         let constructor = Body {
             parameters: 0,

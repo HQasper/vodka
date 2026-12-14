@@ -125,6 +125,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::SteamController) => 3,
     }
 }
 
@@ -138,6 +139,9 @@ fn log_choice(style: Option<Style>) {
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::SteamController) => {
+            tracing::info!("prompts: the title loads the icon movie with Steam Controller names");
         }
     }
 }
@@ -449,6 +453,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::SteamController => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Steam Controller names drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -488,7 +496,7 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        if kept.combined.len() >= MOST_DRAWN * super::LOOKS.len() {
             return base_movie;
         }
     }
@@ -670,13 +678,14 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; super::LOOKS.len()] = [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::SteamController) => 3,
     }
 }
 
@@ -939,7 +948,7 @@ mod tests {
     }
 
     /// What the test's pick gives: 0 the title's own, 1 key caps, 2
-    /// PlayStation symbols.
+    /// PlayStation symbols, 3 the Steam Controller's names.
     static WANTED: AtomicU8 = AtomicU8::new(1);
 
     fn want(style: Option<Style>) {
@@ -947,6 +956,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::SteamController) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -964,10 +974,11 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::SteamController],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::SteamController),
                         _ => None,
                     }),
                 })
@@ -1025,6 +1036,13 @@ mod tests {
         want(Some(Style::PlayStation));
         assert_eq!(ask(3, &name, &two), symbols, "each style is drawn once");
 
+        want(Some(Style::SteamController));
+        let steam = ask(3, &name, &two);
+        assert_eq!(steam.len(), 1);
+        for other in [&xbox, &symbols, &served] {
+            assert_ne!(&steam, other);
+        }
+        assert_eq!(ask(3, &name, &two), steam, "the Steam Controller's names are cached too");
         // Every served copy exports each look's icons, and an icon's class
         // is looked up as its live class, which shows the look picked now:
         // the probe the live icons ask each frame names that look's marker.
@@ -1038,6 +1056,8 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        want(Some(Style::SteamController));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.
