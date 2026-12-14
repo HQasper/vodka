@@ -34,6 +34,8 @@ With multiple controllers connected, Auto checks for duplicate input from remapp
 
 If a PlayStation controller does not respond, install **SDL3** under **Runtimes** and choose **SDL** under **Settings → Controls → DualSense Controller → PlayStation input**. Restart the game. **Native** gives the controller priority and pauses other controllers while it reports input. **Auto** respects your existing environment overrides. Switching input modes keeps your saved trigger and vibration preferences.
 
+A **Steam Controller (2026)** (USB ids `28DE:1302`–`1305`, the Puck included) or a Steam Deck is read through **SDL3** (3.4.10 or newer for the trackpads, their clicks, Grip Sense and the sticks' touch; 3.4.0–3.4.8 read the grip buttons and the gyro only). The rear buttons press pad buttons, the left trackpad is the D-pad, the right trackpad and the gyro (while aiming) turn the camera, the grips play the game's rumble, haptic sounds and trigger effects, the controller plays the phone's sounds, and its light flashes with the police. Prompts show its names (**L1 / R1**, **L2 / R2**, **L3 / R3**) after it is used, or always with `LARP_PROMPTS=steam` or `Prompts = steam` in `bindings.ini`. Its `steam_*` settings go in `controls.ini` beside `bindings.ini`. The game's **Vibration & Haptics Strength** at 0 also mutes its grips.
+
 If the mouse pointer stays visible while you use a controller, try setting `LARP_HIDE_PAD_CURSOR=1`. You can also edit `bindings.ini` during play. The game reloads saved changes automatically.
 
 ### GUI launcher
